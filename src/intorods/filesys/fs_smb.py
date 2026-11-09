@@ -1,186 +1,244 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Created on Fri Jan 17 09:12:30 2020
-SMB class for the filesys library
+
 @author: Erwin van Wieringen
+Purpose: SMB/CIFS filesystem implementation concrete classes using pysmb
 """
+
 import logging
+import os
+import posixpath
 import socket
 import tempfile
-import os
+from typing import List, Optional
 
-from smb.SMBConnection import SMBConnection
 from smb import smb_constants
+from smb.SMBConnection import SMBConnection
+from smb.smb_structs import OperationFailure
 
-from intorods.filesys.fs_base import factory, fs_base, fsobject_base
+from intorods.filesys.fs_base import factory, FSBase, FSObjectBase
 
 logger = logging.getLogger(__name__)
 
 
-def myshortname():
-    return socket.gethostname().split('.')[0]
+def myshortname() -> str:
+    """Return local short hostname."""
+    return socket.gethostname().split(".")[0]
 
 
-def uxtowin(path):
-    return '\\'.join(path.split('/'))
+def uxtowin(path: str) -> str:
+    """Convert POSIX path separators to Windows backslashes."""
+    return path.replace("/", "\\")
 
 
-def wintoux(path):
-    return '/'.join(path.split('\\'))
+def wintoux(path: str) -> str:
+    """Convert Windows backslashes to POSIX forward slashes."""
+    return path.replace("\\", "/")
 
 
-class file_smb(fsobject_base):
-    def __init__(self, fso, path):
+class SMBFSObject(FSObjectBase):
+    """Concrete FSObjectBase implementation for SMB share entries."""
+
+    def __init__(self, fso: "SMBFS", path: str):
         super().__init__(fso, path)
-        self.attr = fso.smb_conn.getAttributes(
-            self.fso.share, uxtowin(self.path))
+        self.fso: "SMBFS" = fso
+        self._attr_cache: Optional[Any] = None
 
-    def copyto(self, dest_fs, dest_path):
+    def refresh_attr(self):
+        """Fetch fresh attributes for target SMB object."""
+        self._attr_cache = self.fso.smb_conn.getAttributes(
+            self.fso.share, uxtowin(self.path)
+        )
+        return self._attr_cache
+
+    @property
+    def attr(self):
+        if self._attr_cache is None:
+            self.refresh_attr()
+        return self._attr_cache
+
+    def copyto(self, dest_fs: FSBase, dest_path: str):
+        """Download file directly into target filesystem file handle."""
         with dest_fs.createfile(dest_path) as destfile:
             self.fso.smb_conn.retrieveFile(
-                self.fso.share, uxtowin(self.path), destfile)
+                self.fso.share, uxtowin(self.path), destfile
+            )
+        dest_fs.invalidate_cache_entry(dest_path)
 
-    def close(self):
-        self.file_obj.close()
-
-    def open(self, mode):
-        self.file_obj = tempfile.NamedTemporaryFile()
+    def open(self, mode: str):
+        """Retrieve remote file to temporary buffer and return handle."""
+        temp_file = tempfile.NamedTemporaryFile(mode="w+b", delete=True)
         self.fso.smb_conn.retrieveFile(
-            self.fso.share, uxtowin(self.path), self.file_obj)
-        self.file_obj.seek(0)
-        return self.file_obj
+            self.fso.share, uxtowin(self.path), temp_file
+        )
+        temp_file.seek(0)
+        return temp_file
 
-    def filesize(self):
+    def filesize(self) -> int:
         return self.attr.file_size
 
-    def isdir(self):
-        return self.attr.file_attributes & smb_constants.ATTR_DIRECTORY > 0
+    def isdir(self) -> bool:
+        return bool(self.attr.file_attributes & smb_constants.ATTR_DIRECTORY)
 
-    def isfile(self):
+    def isfile(self) -> bool:
         return not self.isdir()
 
-    def utc_mtime(self):
-        return int(self.attr.last_write_time//1)
+    def utc_mtime(self) -> int:
+        return int(self.attr.last_write_time // 1)
 
-# TODO
-    def local_mtime(self):
-        return 0
-
-# TODO
-    def set_mtime(self, mtime):
-        pass
+    def set_mtime(self, mtime: float):
+        logger.warning("mtime modification is not implemented for SMBFSObject")
 
 
-class fs_smb(fs_base):
-    def __init__(self, server='', share='', nbserver='', username='',
-                 domain='', password=''):
+class SMBFS(FSBase):
+    """Concrete FSBase implementation for SMB/CIFS network shares via pysmb."""
+
+    def __init__(
+        self,
+        server: str = "",
+        share: str = "",
+        nbserver: str = "",
+        username: str = "",
+        domain: str = "",
+        password: str = "",
+        port: int = 445,
+        **kwargs,
+    ):
         super().__init__(supportsopen=False)
         self.server = server
-        if not nbserver:
-            nbserver = server.split('.')[0].upper()
-        self.nbserver = nbserver
+        self.share = share
+        self.nbserver = nbserver or server.split(".")[0].upper()
         self.username = username
         self.password = password
         self.domain = domain
-        self.smb_conn = None
+        self.port = int(port)
+        self.smb_conn: Optional[SMBConnection] = None
         self.connect()
-        self.share = share
 
     def connect(self):
-        client_machine_name = myshortname()
-        if self.smb_conn:
-            self.smb_conn.close()
-        self.smb_conn = SMBConnection(self.username, self.password, client_machine_name,
-                                      self.nbserver, domain=self.domain, is_direct_tcp=True)
-        if not self.smb_conn.connect(self.server, 445):
-            logger.error('Connection to %s failed' % self.server)
-            exit(2)
+        """Establish SMB TCP session."""
+        if self.smb_conn is not None:
+            self.cleanup()
+
+        client_name = myshortname()
+        self.smb_conn = SMBConnection(
+            self.username,
+            self.password,
+            client_name,
+            self.nbserver,
+            domain=self.domain,
+            is_direct_tcp=(self.port == 445),
+        )
+        if not self.smb_conn.connect(self.server, self.port):
+            raise ConnectionError(f"Failed to connect to SMB server '{self.server}:{self.port}'")
 
     def refresh(self):
+        """Reconnect to SMB server."""
         self.connect()
 
-    def copyfrom(self, source, path):
+    def cleanup(self):
+        """Close active SMB connection."""
+        if self.smb_conn is not None:
+            try:
+                self.smb_conn.close()
+            except Exception:
+                pass
+            self.smb_conn = None
+
+    def __del__(self):
+        self.cleanup()
+
+    @classmethod
+    def create_instance(cls, **kwargs) -> "SMBFS":
+        return cls(**kwargs)
+
+    def copyfrom(self, source, path: str):
+        """Upload stream to target SMB path."""
+        self.refresh()
         self.smb_conn.storeFile(self.share, uxtowin(path), source)
 
-    @staticmethod
-    def factory(**kwargs):
-        return fs_smb(**kwargs)
-
-    def fileexists(self, path):
+    def fileexists(self, path: str) -> bool:
+        self.refresh()
         try:
-            _ = self.smb_conn.getAttributes(self.share, uxtowin(path))
-            return True
-        except:
+            attr = self.smb_conn.getAttributes(self.share, uxtowin(path))
+            return not bool(attr.file_attributes & smb_constants.ATTR_DIRECTORY)
+        except OperationFailure:
             return False
 
-    def folderexists(self, path):
-        path_exists = self.exists(path)
-        if path_exists:
-            dirobject = self.getfile(path)
-            return dirobject.isdir()
-        return False
+    def folderexists(self, path: str) -> bool:
+        self.refresh()
+        try:
+            attr = self.smb_conn.getAttributes(self.share, uxtowin(path))
+            return bool(attr.file_attributes & smb_constants.ATTR_DIRECTORY)
+        except OperationFailure:
+            return False
 
-    def _getfile(self, path):
-        return file_smb(self, path)
+    def _getfile(self, path: str) -> SMBFSObject:
+        return SMBFSObject(self, path)
 
-    def lsdirs(self, path, skip_inaccessible=False):
+    def ls(self, path: str, skip_inaccessible: bool = False) -> List[SMBFSObject]:
+        self.refresh()
         result = []
-        for entry in self.smb_conn.listPath(self.share, uxtowin(path),
-                                            search=smb_constants.SMB_FILE_ATTRIBUTE_DIRECTORY):
-            if not entry.filename in ['.', '..']:
-                fullpath = path + '/' + entry.filename
-                try:
-                    fileobject = self.getfile(fullpath)
-                    result.append(fileobject)
-                except:
-                    pass
+        try:
+            entries = self.smb_conn.listPath(self.share, uxtowin(path))
+            for entry in entries:
+                if entry.filename not in [".", ".."]:
+                    fullpath = posixpath.join(path, entry.filename)
+                    try:
+                        obj = self.getfile(fullpath)
+                        result.append(obj)
+                    except Exception as e:
+                        if not skip_inaccessible:
+                            raise e
+        except OperationFailure as e:
+            if not skip_inaccessible:
+                raise e
         return result
 
-    def lsdirnames(self, path):
+    def lsdirnames(self, path: str) -> List[str]:
+        self.refresh()
         result = []
-        for entry in self.smb_conn.listPath(self.share, uxtowin(path),
-                                            search=smb_constants.SMB_FILE_ATTRIBUTE_DIRECTORY):
-            if not entry.filename in ['.', '..']:
+        entries = self.smb_conn.listPath(
+            self.share,
+            uxtowin(path),
+            search=smb_constants.SMB_FILE_ATTRIBUTE_DIRECTORY,
+        )
+        for entry in entries:
+            if entry.filename not in [".", ".."] and (entry.file_attributes & smb_constants.ATTR_DIRECTORY):
                 result.append(entry.filename)
         return result
 
-    def lsfilenames(self, path):
+    def lsfilenames(self, path: str) -> List[str]:
+        self.refresh()
         result = []
-        SEARCH_MASK = smb_constants.SMB_FILE_ATTRIBUTE_HIDDEN | \
-            smb_constants.SMB_FILE_ATTRIBUTE_SYSTEM | \
-            smb_constants.SMB_FILE_ATTRIBUTE_ARCHIVE | \
-            smb_constants.SMB_FILE_ATTRIBUTE_INCL_NORMAL
-        for entry in self.smb_conn.listPath(self.share, uxtowin(path),
-                                            search=SEARCH_MASK):
-            result.append(entry.filename)
+        entries = self.smb_conn.listPath(self.share, uxtowin(path))
+        for entry in entries:
+            if entry.filename not in [".", ".."] and not (entry.file_attributes & smb_constants.ATTR_DIRECTORY):
+                result.append(entry.filename)
         return result
 
-    def mkdir(self, path, parents=False):
+    def mkdir(self, path: str, parents: bool = False):
+        self.refresh()
         if parents:
-            parentdir, dir = os.path.split(path)
-            if not self.folderexists(parentdir):
+            parentdir, _ = os.path.split(path)
+            if parentdir and not self.folderexists(parentdir):
                 self.mkdir(parentdir, parents=True)
         self.smb_conn.createDirectory(self.share, uxtowin(path))
 
-# TODO
-    def open(self, path, mode):
-        return None
+    def deletefile(self, path: str):
+        self.refresh()
+        self.smb_conn.deleteFiles(self.share, uxtowin(path))
+        self.invalidate_cache_entry(path)
 
-    def ls(self, path, skip_inaccessible=False):
-        result = []
-        for entry in self.smb_conn.listPath(self.share, uxtowin(path)):
-            fullpath = path + '/' + entry.filename
-            try:
-                fileobject = self.getfile(fullpath)
-            except Exception as e:
-                if not skip_inaccessible:
-                    raise e
-            result.append(fileobject)
-        return result
+    def open(self, path: str, mode: str):
+        raise NotImplementedError("Direct streaming open is not supported by SMBFS; use copyto/copyfrom.")
 
 
-
-factory.register('smb', fs_smb.factory,
-                 'server=<server>, share=<sharename>, \
-                 nbserver=<netbios servername>, username=<user>, \
-                 domain=<domain>, password=<password>')
+# Register SMB filesystem factory
+factory.register(
+    "smb",
+    SMBFS.create_instance,
+    "server=<server>, share=<share>, nbserver=<netbios_name>, username=<user>, domain=<domain>, password=<password>",
+)

@@ -18,8 +18,8 @@ inputpath = './test/input'
 
 def test_sync_list():
     outputpath = './test/output1'
-    fs_source = factory.createfs( 'local' )
-    fs_dest = factory.createfs('local')
+    fs_source = factory.create_fs( 'local' )
+    fs_dest = factory.create_fs('local')
     if not fs_dest.folderexists(outputpath):
         fs_dest.mkdir(outputpath)
     LIST = { 
@@ -42,8 +42,8 @@ def test_sync_list():
 
 def test_sync_scan():
     outputpath = './test/output2'
-    fs_source = factory.createfs( 'local' )
-    fs_dest = factory.createfs('local')
+    fs_source = factory.create_fs( 'local' )
+    fs_dest = factory.create_fs('local')
     if not fs_dest.folderexists(outputpath):
         fs_dest.mkdir(outputpath)
     result = sync(fs_source, inputpath,
