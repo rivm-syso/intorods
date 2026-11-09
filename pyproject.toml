@@ -19,6 +19,7 @@ classifiers = [
 ]
 
 dependencies = [
+    "boto3",
     "cryptography",
     "ftputil",
     "paramiko",
