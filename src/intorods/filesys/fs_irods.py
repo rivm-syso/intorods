@@ -202,10 +202,6 @@ class IRODSFS(FSBase):
     def __del__(self):
         self.cleanup()
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "IRODSFS":
-        return cls(**kwargs)
-
     def ls(self, path: str, skip_inaccessible: bool = False) -> List[FSObjectBase]:
         result = []
         try:
@@ -297,6 +293,6 @@ class IRODSFS(FSBase):
 # Register iRODS filesystem with factory
 factory.register(
     "irods",
-    IRODSFS.create_instance,
+    IRODSFS,
     "resource=<dest resource>,timeout=<timeout>,authfile=<authfile>",
 )

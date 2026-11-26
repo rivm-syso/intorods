@@ -12,13 +12,13 @@ import os
 import posixpath
 import socket
 import tempfile
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from smb import smb_constants
 from smb.SMBConnection import SMBConnection
 from smb.smb_structs import OperationFailure
 
-from intorods.filesys.fs_base import factory, FSBase, FSObjectBase
+from intorods.filesys.fs_base import FSBase, FSObjectBase, factory
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +48,7 @@ class SMBFSObject(FSObjectBase):
 
     def refresh_attr(self):
         """Fetch fresh attributes for target SMB object."""
-        self._attr_cache = self.fso.smb_conn.getAttributes(
+        self._attr_cache = self.fso.get_smb_conn().getAttributes(
             self.fso.share, uxtowin(self.path)
         )
         return self._attr_cache
@@ -62,7 +62,7 @@ class SMBFSObject(FSObjectBase):
     def copyto(self, dest_fs: FSBase, dest_path: str):
         """Download file directly into target filesystem file handle."""
         with dest_fs.createfile(dest_path) as destfile:
-            self.fso.smb_conn.retrieveFile(
+            self.fso.get_smb_conn().retrieveFile(
                 self.fso.share, uxtowin(self.path), destfile
             )
         dest_fs.invalidate_cache_entry(dest_path)
@@ -70,7 +70,7 @@ class SMBFSObject(FSObjectBase):
     def open(self, mode: str):
         """Retrieve remote file to temporary buffer and return handle."""
         temp_file = tempfile.NamedTemporaryFile(mode="w+b", delete=True)
-        self.fso.smb_conn.retrieveFile(
+        self.fso.get_smb_conn().retrieveFile(
             self.fso.share, uxtowin(self.path), temp_file
         )
         temp_file.seek(0)
@@ -87,10 +87,22 @@ class SMBFSObject(FSObjectBase):
 
     def utc_mtime(self) -> int:
         return int(self.attr.last_write_time // 1)
-
+    
     def set_mtime(self, mtime: float):
-        logger.warning("mtime modification is not implemented for SMBFSObject")
+        """Set the last modification time of the file or folder on the SMB share."""
+        try:
+            conn = self.fso.get_smb_conn()
+            conn.setLastWriteTime(self.fso.share, uxtowin(self.path), mtime)
+        except Exception as ex:
+            logger.error(f"Failed to set mtime for SMB path '{self.path}': {ex}")
 
+    def accessible(self) -> bool:
+        """Check if the SMB file/folder object is accessible."""
+        try:
+            self.refresh_attr()
+            return True
+        except Exception:
+            return False
 
 class SMBFS(FSBase):
     """Concrete FSBase implementation for SMB/CIFS network shares via pysmb."""
@@ -132,7 +144,14 @@ class SMBFS(FSBase):
             is_direct_tcp=(self.port == 445),
         )
         if not self.smb_conn.connect(self.server, self.port):
+            self.smb_conn = None
             raise ConnectionError(f"Failed to connect to SMB server '{self.server}:{self.port}'")
+
+    def get_smb_conn(self) -> SMBConnection:
+        """Ensure an active SMB connection exists, reconnecting if needed."""
+        if self.smb_conn is None:
+            self.connect()
+        return self.smb_conn
 
     def refresh(self):
         """Reconnect to SMB server."""
@@ -150,27 +169,23 @@ class SMBFS(FSBase):
     def __del__(self):
         self.cleanup()
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "SMBFS":
-        return cls(**kwargs)
-
     def copyfrom(self, source, path: str):
         """Upload stream to target SMB path."""
-        self.refresh()
-        self.smb_conn.storeFile(self.share, uxtowin(path), source)
+        conn = self.get_smb_conn()
+        conn.storeFile(self.share, uxtowin(path), source)
 
     def fileexists(self, path: str) -> bool:
-        self.refresh()
+        conn = self.get_smb_conn()
         try:
-            attr = self.smb_conn.getAttributes(self.share, uxtowin(path))
+            attr = conn.getAttributes(self.share, uxtowin(path))
             return not bool(attr.file_attributes & smb_constants.ATTR_DIRECTORY)
         except OperationFailure:
             return False
 
     def folderexists(self, path: str) -> bool:
-        self.refresh()
+        conn = self.get_smb_conn()
         try:
-            attr = self.smb_conn.getAttributes(self.share, uxtowin(path))
+            attr = conn.getAttributes(self.share, uxtowin(path))
             return bool(attr.file_attributes & smb_constants.ATTR_DIRECTORY)
         except OperationFailure:
             return False
@@ -178,11 +193,15 @@ class SMBFS(FSBase):
     def _getfile(self, path: str) -> SMBFSObject:
         return SMBFSObject(self, path)
 
+    def getfolder(self, path: str) -> SMBFSObject:
+        """Return an SMBFSObject handle for a directory folder path."""
+        return SMBFSObject(self, path)
+
     def ls(self, path: str, skip_inaccessible: bool = False) -> List[SMBFSObject]:
-        self.refresh()
+        conn = self.get_smb_conn()
         result = []
         try:
-            entries = self.smb_conn.listPath(self.share, uxtowin(path))
+            entries = conn.listPath(self.share, uxtowin(path))
             for entry in entries:
                 if entry.filename not in [".", ".."]:
                     fullpath = posixpath.join(path, entry.filename)
@@ -198,9 +217,9 @@ class SMBFS(FSBase):
         return result
 
     def lsdirnames(self, path: str) -> List[str]:
-        self.refresh()
+        conn = self.get_smb_conn()
         result = []
-        entries = self.smb_conn.listPath(
+        entries = conn.listPath(
             self.share,
             uxtowin(path),
             search=smb_constants.SMB_FILE_ATTRIBUTE_DIRECTORY,
@@ -211,25 +230,25 @@ class SMBFS(FSBase):
         return result
 
     def lsfilenames(self, path: str) -> List[str]:
-        self.refresh()
+        conn = self.get_smb_conn()
         result = []
-        entries = self.smb_conn.listPath(self.share, uxtowin(path))
+        entries = conn.listPath(self.share, uxtowin(path))
         for entry in entries:
             if entry.filename not in [".", ".."] and not (entry.file_attributes & smb_constants.ATTR_DIRECTORY):
                 result.append(entry.filename)
         return result
 
     def mkdir(self, path: str, parents: bool = False):
-        self.refresh()
+        conn = self.get_smb_conn()
         if parents:
             parentdir, _ = os.path.split(path)
             if parentdir and not self.folderexists(parentdir):
                 self.mkdir(parentdir, parents=True)
-        self.smb_conn.createDirectory(self.share, uxtowin(path))
+        conn.createDirectory(self.share, uxtowin(path))
 
     def deletefile(self, path: str):
-        self.refresh()
-        self.smb_conn.deleteFiles(self.share, uxtowin(path))
+        conn = self.get_smb_conn()
+        conn.deleteFiles(self.share, uxtowin(path))
         self.invalidate_cache_entry(path)
 
     def open(self, path: str, mode: str):
@@ -239,6 +258,6 @@ class SMBFS(FSBase):
 # Register SMB filesystem factory
 factory.register(
     "smb",
-    SMBFS.create_instance,
+    SMBFS,
     "server=<server>, share=<share>, nbserver=<netbios_name>, username=<user>, domain=<domain>, password=<password>",
 )

@@ -21,7 +21,7 @@ classifiers = [
 dependencies = [
     "cryptography",
     "ftputil",
-    "paramiko",
+    "paramiko<4",
     "python-irodsclient",
     "pyyaml",
     "pysmb",

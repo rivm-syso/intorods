@@ -69,10 +69,6 @@ class LocalFS(FSBase):
     def __init__(self):
         super().__init__(supportsopen=True)
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "LocalFS":
-        return cls()
-
     def createfile(self, path: str):
         return open(path, "wb")
 
@@ -115,4 +111,4 @@ class LocalFS(FSBase):
 
 
 # Register local filesystem with factory
-factory.register("local", LocalFS.create_instance, "Local OS Filesystem")
+factory.register("local", LocalFS, "Local OS Filesystem")

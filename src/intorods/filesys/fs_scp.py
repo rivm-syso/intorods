@@ -156,10 +156,6 @@ class SCPFS(FSBase):
     def __del__(self):
         self.cleanup()
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "SCPFS":
-        return cls(**kwargs)
-
     def fileexists(self, path: str) -> bool:
         self.refresh()
         try:
@@ -225,6 +221,6 @@ class SCPFS(FSBase):
 # Register SFTP/SCP filesystem factory
 factory.register(
     "scp",
-    SCPFS.create_instance,
+    SCPFS,
     "hostname=<hostname>,user=<username>,private_key=<private_key>",
 )
