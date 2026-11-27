@@ -13,12 +13,13 @@ import logging
 import math
 import os
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 import irods.keywords as kw
 from irods.column import Criterion
 from irods.exception import CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
-from irods.models import Collection, CollectionMeta, DataObject
+from irods.models import Collection, CollectionMeta, DataObject, Zone
 from irods.session import iRODSSession
 
 from intorods.filesys.fs_base import (
@@ -28,6 +29,9 @@ from intorods.filesys.fs_base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Validate session on this interval
+_SESSION_RECHECK_INTERVAL = 30
 
 
 def utc2local(utc: float) -> float:
@@ -173,31 +177,62 @@ class IRODSFS(FSBase):
         **kwargs,
     ):
         super().__init__(supportsopen=True)
-
+        self.resource = resource
+        self.timeout = timeout
         if authfile:
             if not os.path.isfile(authfile):
                 raise FileNotFoundError(f"iRODS authentication file not found: {authfile}")
-            session_params = {"irods_env_file": authfile}
+            self._session_params = {"irods_env_file": authfile}
         else:
             env_file = os.environ.get(
                 "IRODS_ENVIRONMENT_FILE",
                 os.path.expanduser("~/.irods/irods_environment.json"),
             )
-            session_params = {"irods_env_file": env_file}
+            self._session_params = {"irods_env_file": env_file}
+        self._irods_session = None
+        self._last_validated: float = 0.0
+                
 
-        self.irods_session = iRODSSession(**session_params)
-        if timeout:
-            self.irods_session.connection_timeout = int(timeout)
+    def _create_session(self) -> iRODSSession:
+        new_session = iRODSSession(**self._session_params)
+        if self.timeout:
+            new_session.connection_timeout = int(self.timeout)
+        return new_session
 
-        self.resource = resource
-
+    def _is_session_valid(self) -> bool:
+        """Verify the underlying iRODS connection is still alive."""
+        if self._irods_session is None:
+            return False
+        
+        now = time.monotonic()
+        if (now - self._last_validated) < _SESSION_RECHECK_INTERVAL:
+            return True
+        try:
+            # Lightweight server query to verify socket liveness
+            list(self._irods_session.query(Zone.name))
+            self._last_validated = now
+            return True
+        except Exception as ex:
+            logger.debug(f"iRODS session validation failed: {ex}")
+            return False
+    
+    @property
+    def irods_session(self) -> iRODSSession:
+        """Return an active iRODSSession, reconnecting automatically if dropped."""
+        if not self._is_session_valid():
+            logger.debug("Establishing new iRODS session...")
+            if self._irods_session is not None:
+                self.cleanup()
+            self._irods_session = self._create_session()
+        return self._irods_session
+    
     def cleanup(self):
-        if hasattr(self, "irods_session") and self.irods_session:
+        if self._irods_session:
             try:
-                self.irods_session.cleanup()
+                self._irods_session.cleanup()
             except Exception:
                 pass
-            self.irods_session = None
+            self._irods_session = None
 
     def __del__(self):
         self.cleanup()
