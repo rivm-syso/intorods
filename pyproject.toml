@@ -22,7 +22,7 @@ dependencies = [
     "boto3",
     "cryptography",
     "ftputil",
-    "paramiko",
+    "paramiko<4",
     "python-irodsclient",
     "pyyaml",
     "pysmb",

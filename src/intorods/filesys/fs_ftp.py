@@ -119,10 +119,6 @@ class FTPFS(FSBase):
                 pass
             self.ftp = None
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "FTPFS":
-        return cls(**kwargs)
-
     def fileexists(self, path: str) -> bool:
         return self.ftp.path.isfile(path)
 
@@ -170,6 +166,6 @@ class FTPFS(FSBase):
 # Register FTP filesystem factory
 factory.register(
     "ftp",
-    FTPFS.create_instance,
+    FTPFS,
     "hostname=<host>,user=<user>,password=<pass>,port=21",
 )

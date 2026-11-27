@@ -121,6 +121,7 @@ def queue_copyjobs(
         destdir = os.path.join(destbase, relpath).rstrip("/")
         if destdir and destdir not in dircache:
             if not destfs.folderexists(destdir):
+                logger.debug(f'Create destination folder {destdir}')
                 destfs.mkdir(destdir, parents=True)
             dircache.add(destdir)
 

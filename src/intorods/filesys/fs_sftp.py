@@ -138,10 +138,6 @@ class SFTPFS(FSBase):
     def __del__(self):
         self.cleanup()
 
-    @classmethod
-    def create_instance(cls, **kwargs) -> "SFTPFS":
-        return cls(**kwargs)
-
     def fileexists(self, path: str) -> bool:
         self.refresh()
         try:
@@ -215,6 +211,6 @@ class SFTPFS(FSBase):
 # Register SFTP filesystem factory
 factory.register(
     "sftp",
-    SFTPFS.create_instance,
+    SFTPFS,
     "hostname=<hostname>,user=<username>,password=<password>",
 )
