@@ -3,10 +3,12 @@
 
 import io
 import logging
+import posixpath
 import os
 import time
 from typing import List, Optional
-
+from datetime import datetime
+import base64
 import boto3
 from botocore.exceptions import ClientError
 
@@ -35,9 +37,47 @@ class S3FileObject(FSObjectBase):
     def filesize(self) -> int:
         return self._fetch_head()["ContentLength"]
 
+    def calculate_checksum(self) -> str:
+        """Return SHA-256 hex checksum from S3 headers if available, else stream and hash."""
+        try:
+            head = self.fso.s3_client.head_object(
+                Bucket=self.bucket_name,
+                Key=self.key,
+                ChecksumMode="ENABLED",
+            )
+            cs_b64 = head.get("ChecksumSHA256")
+            if cs_b64:
+                return base64.b64decode(cs_b64).hex()
+        except ClientError as ex:
+            logger.debug(f"S3 ChecksumMode query unsupported or failed for '{self.key}': {ex}")
+
+        return super().calculate_checksum()
+
     def utc_mtime(self) -> int:
-        last_modified = self._fetch_head()["LastModified"]
-        return int(last_modified.timestamp())
+        head = self._fetch_head()
+
+        # 1. Check custom metadata if preserved on upload
+        user_meta = head.get("Metadata", {})
+        if "mtime" in user_meta:
+            try:
+                return int(float(user_meta["mtime"]))
+            except ValueError:
+                pass
+
+        # 2. Check standard head_object LastModified
+        last_modified = head.get("LastModified")
+        if isinstance(last_modified, datetime):
+            return int(last_modified.timestamp())
+
+        # 3. Fallback: list_objects_v2 often returns LastModified even when head_object omits it
+        resp = self.fso.s3_client.list_objects_v2(
+            Bucket=self.bucket_name, Prefix=self.key, MaxKeys=1
+        )
+        for obj in resp.get("Contents", []):
+            if obj.get("Key") == self.key and "LastModified" in obj:
+                return int(obj["LastModified"].timestamp())
+
+        return 0
 
     def accessible(self) -> bool:
         try:
@@ -119,7 +159,8 @@ class S3FolderObject(FSObjectBase):
         return 0
 
     def utc_mtime(self) -> int:
-        return int(time.time())
+        #S3 Folders have no timestamp
+        return 0
 
     def accessible(self) -> bool:
         return True
@@ -128,7 +169,9 @@ class S3FolderObject(FSObjectBase):
         raise IsADirectoryError(f"Cannot open directory prefix '{self.path}'")
 
     def set_mtime(self, mtime: float):
-        pass
+        logger.debug(
+            f"set_mtime called on S3 prefix '{self.path}', but S3 prefixes have no modifiable timestamp."
+        )
 
 
 class FSS3(FSBase):
@@ -158,14 +201,26 @@ class FSS3(FSBase):
 
         self.s3_client = session.client("s3", **client_kwargs)
 
-    def getfile(self, path: str) -> S3FileObject:
+    def _getfile(self, path: str) -> S3FileObject:
         return S3FileObject(self, path)
 
     def getfolder(self, path: str) -> S3FolderObject:
         return S3FolderObject(self, path)
 
     def fileexists(self, path: str) -> bool:
-        return self.getfile(path).accessible()
+        key = path.lstrip("/")
+        if not key or key.endswith("/"):
+            return False
+        try:
+            self.s3_client.head_object(Bucket=self.bucket_name, Key=key)
+            return True
+        except ClientError as ex:
+            err_code = ex.response.get("Error", {}).get("Code", "")
+            if err_code in ("404", "NoSuchKey", "NotFound"):
+                return False
+            if err_code in ("403", "AccessDenied"):
+                return True
+            raise
 
     def folderexists(self, path: str) -> bool:
         prefix = path.lstrip("/").rstrip("/") + "/" if path.strip("/") else ""
@@ -176,15 +231,37 @@ class FSS3(FSBase):
 
     def mkdir(self, path: str, parents: bool = True) -> S3FolderObject:
         """Create empty folder marker in S3."""
-        prefix = path.lstrip("/").rstrip("/") + "/"
-        if prefix != "/":
-            self.s3_client.put_object(Bucket=self.bucket_name, Key=prefix)
+        clean_path = path.strip("/")
+        if clean_path:
+            self.s3_client.put_object(Bucket=self.bucket_name, Key=f"{clean_path}/")
         return self.getfolder(path)
+
+    def createfile(self, path: str) -> S3WriteStream:
+        """Create a new writable S3 stream for the given path."""
+        self.invalidate_cache_entry(path)
+        key = path.lstrip("/")
+        return S3WriteStream(self.s3_client, self.bucket_name, key)
 
     def deletefile(self, path: str):
         key = path.lstrip("/")
         self.s3_client.delete_object(Bucket=self.bucket_name, Key=key)
         self.invalidate_cache_entry(path)
+        
+    def ls(self, path: str, skip_inaccessible: bool = False) -> List[FSObjectBase]:
+        result: List[FSObjectBase] = []
+        for ff in self.lsfilenames(path):
+            full_path = posixpath.join(path, ff)
+            obj = self.getfile(full_path)
+            if skip_inaccessible and not obj.accessible():
+                continue
+            result.append(obj)
+        for dd in self.lsdirnames(path):
+            full_path = posixpath.join(path, dd)
+            folder = self.getfolder(full_path)
+            if skip_inaccessible and not folder.accessible():
+                continue
+            result.append(folder)
+        return result
 
     def lsdirnames(self, path: str) -> List[str]:
         prefix = path.lstrip("/").rstrip("/") + "/" if path.strip("/") else ""

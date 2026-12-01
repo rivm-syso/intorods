@@ -166,9 +166,8 @@ def sync_worker(
                 pass
             return True
         except Exception as ex:
-            err_code = getattr(ex, "code", "None")
             logger.error(
-                f"T{thread_id}: ERROR COPYING {entry.path}. Exception code: {err_code}"
+                f"T{thread_id}: ERROR COPYING {entry.path}. Exception: {ex.__class__.__name__}[{ex.args}]"
             )
             return False
 
