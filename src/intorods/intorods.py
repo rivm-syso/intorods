@@ -123,6 +123,25 @@ def parse_extra_options(options: Optional[str]) -> Dict[str, str]:
     return outp
 
 
+def load_yaml_options(filepath: str) -> Dict[str, Any]:
+    """Load filesystem connection options from a YAML file."""
+    if not os.path.isfile(filepath):
+        logger.error(f"Options file not found: '{filepath}'")
+        cleanup_and_exit(1)
+    try:
+        with open(filepath, "r") as fh:
+            data = yaml.safe_load(fh)
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            logger.error(f"Options file '{filepath}' must contain a YAML mapping (key: value)")
+            cleanup_and_exit(1)
+        return data
+    except yaml.YAMLError as err:
+        logger.error(f"Failed to parse YAML options file '{filepath}': {err}")
+        cleanup_and_exit(1)
+
+
 def parse_checksum_file(
     fs_source: Any,
     folder: Any,
@@ -609,7 +628,13 @@ def main():
         "-s", "--source_fs", help="Source filesystem name", default="local"
     )
     parser.add_argument("-o", "--source_options", help="Source options")
+    parser.add_argument(
+        "--source_options_file", help="YAML file containing source options", default=None
+    )    
     parser.add_argument("-d", "--irods_options", help="iRODS options")
+    parser.add_argument(
+        "--irods_options_file", help="YAML file containing iRODS options", default=None
+    )    
     parser.add_argument("-R", "--resource", help="Destination resource", default="")
 
     parser.add_argument(
@@ -741,7 +766,11 @@ def main():
 
     logger.debug(f"{__name__} startup for data source '{args.data_source_name}'.")
 
-    source_options = parse_extra_options(args.source_options)
+    source_options: Dict[str, Any] = {}
+    if args.source_options_file:
+        source_options.update(load_yaml_options(args.source_options_file))
+    source_options.update(parse_extra_options(args.source_options))    
+
     metadata: Dict[str, str] = {}
 
     if args.metadata_file:
@@ -758,8 +787,12 @@ def main():
             k, v = m.split("=", 1)
             metadata[k] = v
 
-    dest_options = parse_extra_options(args.irods_options)
-    dest_options["resource"] = args.resource
+    dest_options: Dict[str, Any] = {}
+    if args.irods_options_file:
+        dest_options.update(load_yaml_options(args.irods_options_file))
+    dest_options.update(parse_extra_options(args.irods_options))
+    if args.resource or "resource" not in dest_options:
+        dest_options["resource"] = args.resource
 
     timestamp_list = {}
     for item in args.timestamp_age:
