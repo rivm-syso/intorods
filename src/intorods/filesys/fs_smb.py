@@ -8,6 +8,7 @@ Purpose: SMB/CIFS filesystem implementation concrete classes using pysmb
 """
 
 import logging
+import io
 import os
 import posixpath
 import socket
@@ -37,6 +38,20 @@ def wintoux(path: str) -> str:
     """Convert Windows backslashes to POSIX forward slashes."""
     return path.replace("\\", "/")
 
+class SMBWriteStream(io.BytesIO):
+    """Buffer stream that uploads content to an SMB share upon close."""
+
+    def __init__(self, fso: "SMBFS", path: str):
+        super().__init__()
+        self.fso = fso
+        self.path = path
+
+    def close(self):
+        if not self.closed:
+            self.seek(0)
+            conn = self.fso.get_smb_conn()
+            conn.storeFile(self.fso.share, uxtowin(self.path), self)
+            super().close()
 
 class SMBFSObject(FSObjectBase):
     """Concrete FSObjectBase implementation for SMB share entries."""
@@ -245,6 +260,11 @@ class SMBFS(FSBase):
             if parentdir and not self.folderexists(parentdir):
                 self.mkdir(parentdir, parents=True)
         conn.createDirectory(self.share, uxtowin(path))
+
+    def createfile(self, path: str) -> SMBWriteStream:
+        """Create a new writable SMB stream for the given path."""
+        self.invalidate_cache_entry(path)
+        return SMBWriteStream(self, path)
 
     def deletefile(self, path: str):
         conn = self.get_smb_conn()
