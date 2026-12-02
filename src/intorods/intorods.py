@@ -260,7 +260,8 @@ def replicate_data_folder(sfs_name, sfs_opts, dfs_name, dfs_opts,
                           minimum_age=None,
                           cs_filter_file='',
                           scan=False,
-                          scan_filter_file=''):
+                          scan_filter_file='',
+                          exclude_patterns=None):
     """Replicate a data folder from source filesystem to destination 
     file system by iterating over the direct subfolders of the given
     sourcepath and syncing them piecewise.
@@ -294,6 +295,8 @@ def replicate_data_folder(sfs_name, sfs_opts, dfs_name, dfs_opts,
             the _attr_ attributes must be present. The value is assumed to be a timestamp. In order to be copied,
             it has to be at least _age_ old. Added especially for adding image data to a collection after 
             processing has finished
+        exclude_patterns: List of regex patterns matching directory names
+            to exclude during source search, including their subdirectories.
 
         == uniqueid parameters == 
         The script adds uniqueid metadata to the destination folder.
@@ -328,18 +331,38 @@ def replicate_data_folder(sfs_name, sfs_opts, dfs_name, dfs_opts,
     """
     Skip skip_subdirs subdirs, to handle minion data export
     """
+
+    excluded_patterns = [
+        re.compile(p, re.IGNORECASE)
+        for p in (exclude_patterns or [])]
+
     def folderlist(fs, current_dir, levels=0):
+        def is_excluded(folder):
+            if any(
+                p.fullmatch(folder.shortname())
+                for p in excluded_patterns):
+                logger.info(
+                    "Skipping excluded directory %s", folder.path)
+                return True
+            return False
         if levels == 0:
             try:
-                dirs = fs.lsdirs(current_dir, skip_inaccessible=True)
+                dirs = fs.lsdirs(
+                    current_dir, skip_inaccessible=True)
             except:
-                # Skip inaccessible/special directories
-                logger.error("ERROR reading directory %s" % current_dir)
+                logger.error(
+                    "ERROR reading directory %s", current_dir)
                 dirs = []
+
+            dirs = [
+                folder for folder in dirs
+                if not is_excluded(folder)]
         else:
             dirs = []
             for subfolder in fs.lsdirs(current_dir, skip_inaccessible=True):
-                dirs = dirs + folderlist(fs, subfolder.path, levels-1)
+                if is_excluded(subfolder):
+                    continue
+                dirs = dirs + folderlist(fs, subfolder.path, levels - 1)
         return dirs
 
     for folder in folderlist(fs_source, sourcepath, levels=skip_subdirs):
@@ -589,6 +612,13 @@ def main():
                         help='Skip this number of subdirectories while searching for source directories', type=int, default=0)
     parser.add_argument('-P', '--folder_pattern',
                         help='Pattern to match foldername', default='')
+    parser.add_argument(
+                        '--exclude-pattern',
+                        dest='exclude_pattern',
+                        help='Regex pattern for directories to skip during source search. '
+                        'Can be specified multiple times.',
+                        action='append',
+                        default=[])
     parser.add_argument('-f', '--flag_filename',
                         help='Flag filename', default='')
     parser.add_argument('-g', '--flag_age',
@@ -643,6 +673,16 @@ def main():
 
     args = parser.parse_args()
 
+    if args.exclude_pattern and not args.search:
+        parser.error("--exclude-pattern requires --search")
+
+    for pattern in args.exclude_pattern:
+        try:
+            re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            parser.error(
+                f"Invalid exclude pattern {pattern!r}: {exc}")
+
     assert args.source_path, "Source path is required"
     assert args.coll, "Destination collection is required"
 
@@ -693,6 +733,7 @@ def main():
                               checksumfileformat=args.checksum_file_format,
                               checksumfileschema=args.checksum_file_schema,
                               pattern=args.folder_pattern,
+                              exclude_patterns=args.exclude_pattern,
                               metadata=metadata,
                               skip_subdirs=args.skip_subdirs,
                               copy_procs=args.copy_procs,
