@@ -54,7 +54,7 @@ FILE_FORMAT_TEXT = "text"
 FILE_FORMAT_BASECLEAR = "baseclear"
 FILE_FORMAT_GENERIC_JSON = "generic"
 
-PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+PACKAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
 BASECLEAR_SCHEMA_FILE = os.path.join(
     PACKAGE_DIR, "schemas", "baseclear_checksum_file_schema.json"
 )
