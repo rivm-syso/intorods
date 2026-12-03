@@ -1,9 +1,6 @@
 run_unittests:
-  image: continuumio/miniconda3
-  before_script:
-    - conda env create -f conda/intorods.yaml
-    - source activate intorods
-    - pip install pytest pytest-mock mock
+  image: python:3
   script:
-    - source activate intorods
+    - pip install -e .
+    - pip  install pytest pytest-mock mock
     - pytest test
