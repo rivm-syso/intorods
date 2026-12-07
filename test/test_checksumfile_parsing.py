@@ -15,7 +15,7 @@ class TestParseChecksumFile(unittest.TestCase):
         """
         Test the parsing of the simple text-format
         """
-        fs_source = factory.createfs( "local" )
+        fs_source = factory.create_fs( "local" )
         result = parse_checksum_file( fs_source,
                                       fs_source.getfile("./test/data"),
                                       "text_checksumfile1",
@@ -30,7 +30,7 @@ class TestParseChecksumFile(unittest.TestCase):
         """
         Test the parsing of the json format with default path per file
         """
-        fs_source = factory.createfs( "local" )
+        fs_source = factory.create_fs( "local" )
         JSON_SCHEMA=None
         with open( BASECLEAR_SCHEMA_FILE) as f:
             JSON_SCHEMA = json.load(f)
@@ -48,7 +48,7 @@ class TestParseChecksumFile(unittest.TestCase):
         """
         Test the parsing of the json format with explicit path per file
         """
-        fs_source = factory.createfs( "local" )
+        fs_source = factory.create_fs( "local" )
         JSON_SCHEMA=None
         with open( BASECLEAR_SCHEMA_FILE) as f:
             JSON_SCHEMA = json.load(f)
@@ -66,7 +66,7 @@ class TestParseChecksumFile(unittest.TestCase):
         """
         Test no exception happens when checksum file is not found
         """
-        fs_source = factory.createfs( "local" )
+        fs_source = factory.create_fs( "local" )
         JSON_SCHEMA=None
         with open( BASECLEAR_SCHEMA_FILE) as f:
             JSON_SCHEMA = json.load(f)
@@ -82,7 +82,7 @@ class TestParseChecksumFile(unittest.TestCase):
         """
         Test file globbing works and will parse file if a SINGLE file matches!
         """
-        fs_source = factory.createfs( "local" )
+        fs_source = factory.create_fs( "local" )
         JSON_SCHEMA=None
         with open( BASECLEAR_SCHEMA_FILE) as f:
             JSON_SCHEMA = json.load(f)

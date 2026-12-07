@@ -4,112 +4,168 @@
 Created on Thu May 25 11:00:00 2023
 
 @author: jansser
+Purpose: FTP filesystem implementation concrete classes using ftputil
 """
 
+from datetime import datetime, timezone
+import logging
 import os
 import stat
-from datetime import datetime
+from typing import List, Optional
 
 import ftputil
+import ftputil.error
 
-from intorods.filesys.fs_base import factory, fs_base, fsobject_base
+from intorods.filesys.fs_base import factory, FSBase, FSObjectBase
+
+logger = logging.getLogger(__name__)
 
 
-class file_ftp(fsobject_base):
-    def __init__(self, fso, path):
+class FTPFSObject(FSObjectBase):
+    """Concrete FSObjectBase implementation for FTP objects."""
+
+    def __init__(self, fso: "FTPFS", path: str):
         super().__init__(fso, path)
-        self._lstat = self.fso.ftp.lstat(self.path)
+        self.fso: "FTPFS" = fso
+        self._stat_cache: Optional[stat.struct_stat] = None
 
-    def filesize(self):
-        return self.fso.ftp.path.getsize(self.path)
+    def _fetch_stat(self) -> stat.struct_stat:
+        if self._stat_cache is None:
+            self._stat_cache = self.fso.ftp.lstat(self.path)
+        return self._stat_cache
 
-    def isfile(self):
-        return not stat.S_ISDIR(self._lstat.st_mode)
+    def filesize(self) -> int:
+        return self._fetch_stat().st_size
 
+    def isdir(self) -> bool:
+        return stat.S_ISDIR(self._fetch_stat().st_mode)
 
-    def accessible(self):
+    def isfile(self) -> bool:
+        return not self.isdir()
+
+    def accessible(self) -> bool:
         if self.isdir():
             try:
                 self.fso.ftp.listdir(self.path)
-            except:
+                return True
+            except Exception:
                 return False
-            return True
         else:
             try:
-                fo = self.fso.ftp.file(self.path, "r")
-                if fo:
+                with self.fso.ftp.open(self.path, "rb") as fo:
                     return fo.readable()
-            except IOError:
+            except (IOError, ftputil.error.FTPOpenError):
                 return False
-        return False
 
-    def open(self, mode):
+    def open(self, mode: str):
         return self.fso.ftp.open(self.path, mode)
 
-    def set_mtime(self, mtime):
-        # not implemented in ftputil, using raw FTP via underlying ftplib 
-        # this is not implemented on all FTP servers, or you may lack rights!
-        formatted_time = datetime.utcfromtimestamp(mtime).strftime('%Y%m%d%H%M%S')
-        self.ftp._session.voidcmd(f"MFMT {self.path} {formatted_time}")
+    def set_mtime(self, mtime: float):
+        """Set mtime via raw MFMT FTP command (if supported by server)."""
+        dt = datetime.fromtimestamp(mtime, tz=timezone.utc)
+        formatted_time = dt.strftime("%Y%m%d%H%M%S")
+        try:
+            # MFMT syntax: MFMT <time> <path>
+            session = self.fso.ftp._session
+            session.voidcmd(f"MFMT {formatted_time} {self.path}")
+            self._stat_cache = None  # Invalidate stat cache
+        except Exception as e:
+            logger.warning(f"Could not set mtime on {self.path} via MFMT: {e}")
 
-    def utc_mtime(self):
-        return self._lstat.st_mtime
+    def utc_mtime(self) -> float:
+        return self._fetch_stat().st_mtime
 
-    def isdir(self):
-        return stat.S_ISDIR(self._lstat.st_mode)
 
-class fs_ftp(fs_base):
-    def __init__(self, hostname='', user='anonymous', password='me@domain.com'):
+class FTPFS(FSBase):
+    """Concrete FSBase implementation for FTP filesystems via ftputil."""
+
+    def __init__(
+        self, hostname: str = "", user: str = "anonymous", password: str = "me@domain.com", port: int = 21
+    ):
         super().__init__(supportsopen=True)
         self.hostname = hostname
         self.user = user
-        self.ftp = ftputil.FTPHost(hostname, user, password)
-        # try to correct the difference in timezone. Due to the implementation,
-        # this is only possible if you have write access to the ftp server!
+        self.password = password
+        self.port = port
+        self.ftp: Optional[ftputil.FTPHost] = None
+        self.connect()
+
+    def connect(self):
+        """Establish or re-establish FTP session."""
+        if self.ftp is not None:
+            self.cleanup()
+
+        self.ftp = ftputil.FTPHost(
+            self.hostname, self.user, self.password, port=self.port
+        )
         try:
             self.ftp.synchronize_times()
-        except:
-            pass
+        except Exception as e:
+            logger.debug(f"FTP time synchronization skipped: {e}")
 
-    @staticmethod
-    def factory(**kwargs):
-        return fs_ftp(**kwargs)
-
-    def fileexists(self, path):
+    def refresh(self):
+        """Reconnect to FTP server if connection timed out."""
         try:
-            fileobject = self.getfile(path)
-        except:
-            return False
-        return fileobject.isfile()
+            self.ftp.pwd()
+        except Exception:
+            logger.info("FTP session timed out. Reconnecting...")
+            self.connect()
 
-    def folderexists(self, path):
-        try:
-            self.ftp.exists(path)
-        except:
-            return False
-        return True
-
-    def _getfile(self, path):
-        return file_ftp(self, path)
-
-    def ls(self, path, skip_inaccessible=False):
-        result = []
-        for file in self.ftp.listdir(path):
-            fullpath = path + '/' + file
+    def cleanup(self):
+        if self.ftp is not None:
             try:
-                fileobject = self.getfile(fullpath)
+                self.ftp.close()
+            except Exception:
+                pass
+            self.ftp = None
+
+    def fileexists(self, path: str) -> bool:
+        return self.ftp.path.isfile(path)
+
+    def folderexists(self, path: str) -> bool:
+        return self.ftp.path.isdir(path)
+
+    def _getfile(self, path: str) -> FTPFSObject:
+        return FTPFSObject(self, path)
+
+    def ls(self, path: str, skip_inaccessible: bool = False) -> List[FTPFSObject]:
+        self.refresh()
+        result = []
+        for name in self.ftp.listdir(path):
+            fullpath = os.path.join(path, name).replace("\\", "/")
+            try:
+                obj = self.getfile(fullpath)
+                result.append(obj)
             except Exception as e:
+                logger.error( f"While listing {path} encountered Exception {e}" )
                 if not skip_inaccessible:
                     raise e
-            result.append(fileobject)
         return result
 
-    def mkdir(self, path, parents=False):
-        exit(1)
+    def mkdir(self, path: str, parents: bool = False):
+        self.refresh()
+        if parents:
+            self.ftp.makedirs(path)
+        else:
+            self.ftp.mkdir(path)
 
-    def open(self, path, mode):
+    def open(self, path: str, mode: str):
+        self.refresh()
         return self.ftp.open(path, mode)
 
+    def deletefile(self, path: str):
+        self.refresh()
+        self.ftp.remove(path)
+        self.invalidate_cache_entry(path)
 
-factory.register('ftp', fs_ftp.factory,
-                 'hostname=<hostname>,user=<username>,password=<password>')
+    def createfile(self, path: str):
+        self.refresh()
+        return self.ftp.open(path, "wb")
+
+
+# Register FTP filesystem factory
+factory.register(
+    "ftp",
+    FTPFS,
+    "hostname=<host>,user=<user>,password=<pass>,port=21",
+)

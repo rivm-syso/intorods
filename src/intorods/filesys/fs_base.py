@@ -1,7 +1,7 @@
 """
 Created on Mon May  6 14:28:12 2019
 @author: Erwin van Wieringen
-Purpose: abstract filesystem base class
+Purpose: Abstract filesystem base class
 """
 
 import fnmatch
@@ -10,7 +10,8 @@ import logging
 import os
 import shutil
 from abc import ABC, abstractmethod
-from datetime import datetime
+from contextlib import contextmanager
+from typing import Dict, List, Optional, Tuple
 
 BUF_SIZE = 1024 * 1024 * 4
 
@@ -18,65 +19,66 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
 
-class fsFactory():
-    _fscreators = {}
+class FSFactory:
+    """Factory class for registering and creating filesystem instances."""
 
     def __init__(self):
-        self._fscreators = {}
-        self._optiontext = {}
+        self._fs_creators = {}
+        self._option_text = {}
 
-    def register(self, name, creator, optionText):
-        self._fscreators[name] = creator
-        self._optiontext[name] = optionText
+    def register(self, name: str, creator, option_text: str):
+        self._fs_creators[name] = creator
+        self._option_text[name] = option_text
 
-    def createfs(self, name, **params):
-        creator = self._fscreators[name]
+    def create_fs(self, name: str, **params) -> "FSBase":
+        if name not in self._fs_creators:
+            raise KeyError(f"Filesystem '{name}' is not registered.")
+        creator = self._fs_creators[name]
         return creator(**params)
 
-    def listfs(self):
-        print('Filesystem   Options\n===============================================')
-        for i in self._fscreators:
-            print("%-10s %-40s" % (i, self._optiontext[i]))
+    def get_registered_fs(self) -> Dict[str, str]:
+        """Return registered filesystems as a mapping of name -> description."""
+        return dict(self._option_text)
+
+    def format_list(self) -> str:
+        """Format registered filesystems as a printable string table."""
+        lines = [f"{'Filesystem':<12} {'Options':<40}", "=" * 55]
+        for name, opts in self._option_text.items():
+            lines.append(f"{name:<12} {opts:<40}")
+        return "\n".join(lines)
 
 
-factory = fsFactory()
+factory = FSFactory()
 
 
-# class fsbuilder():
-#    def __init__(self):
-#        self._instance = None
-#
-#    def options(self):
-#        return '-'
+class FSObjectBase(ABC):
+    """Abstract base class representing a single object (file or directory) in a filesystem."""
 
-
-class fsobject_base(ABC):
-    def __init__(self, fso, path):
+    def __init__(self, fso: "FSBase", path: str):
         self.fso = fso
         self.path = path
-        self._checksum = None
+        self._checksum: Optional[str] = None
 
     @abstractmethod
-    def isdir(self):
+    def isdir(self) -> bool:
         pass
 
     @abstractmethod
-    def isfile(self):
+    def isfile(self) -> bool:
         pass
 
-    def accessible(self):
-        # Test if object is accessible for reading
-        # can be reimplemented in derived classes
+    def accessible(self) -> bool:
+        """Test if the object can be opened for reading."""
         try:
-            _ = self.open('r')
-        except:
+            with fopen(self, "r"):
+                return True
+        except Exception:
             return False
-        return True
 
-    def calculate_checksum(self):
-        #        logger.debug('Expensive checksum calc for %s' % self.path)
+    def calculate_checksum(self) -> str:
+        """Calculate the SHA-256 checksum of the object."""
         sha256 = hashlib.sha256()
-        with fopen(self, 'rb') as f:
+        with fopen(self, "rb") as f:
             while True:
                 data = f.read(BUF_SIZE)
                 if not data:
@@ -85,167 +87,172 @@ class fsobject_base(ABC):
         return sha256.hexdigest()
 
     @property
-    def checksum(self):
+    def checksum(self) -> str:
         if self._checksum is None:
             self._checksum = self.calculate_checksum()
         return self._checksum
 
     @checksum.setter
-    def checksum(self, cs):
+    def checksum(self, cs: str):
         self._checksum = cs
 
-    def compareto(self, other, compareChecksums=True):
-        if compareChecksums:
-            if self.checksum == other.checksum:
-                return True
-                # fixes an issue where files are registered with correct hash in ICAT, but not copied correctly
-                if self.filesize() == other.filesize():
-                    if self.utc_mtime() == other.utc_mtime():
-                        return True
-        else:
-            if self.filesize() == other.filesize():
-                if self.utc_mtime() == other.utc_mtime():
-                    return True
-        return False
+    def compare_to(self, other: "FSObjectBase", compare_checksums: bool = True) -> bool:
+        """Compare this file object to another using checksum or size + mtime."""
+        if compare_checksums:
+            return self.checksum == other.checksum
+        return (
+            self.filesize() == other.filesize()
+            and self.utc_mtime() == other.utc_mtime()
+        )
 
-    def copyto(self, dest_fs, dest_path):
-        source_fp = self.open('rb')
-        dest_fp = dest_fs.createfile(dest_path)
-        shutil.copyfileobj(source_fp, dest_fp, BUF_SIZE)
-        source_fp.close()
-        dest_fp.close()
+    def copyto(self, dest_fs: "FSBase", dest_path: str):
+        """Copy this file to a target path on a destination filesystem."""
+        with fopen(self, "rb") as source_fp:
+            dest_fp = dest_fs.createfile(dest_path)
+            try:
+                shutil.copyfileobj(source_fp, dest_fp, BUF_SIZE)
+            finally:
+                dest_fp.close()
         dest_fs.invalidate_cache_entry(dest_path)
 
     @abstractmethod
-    def filesize(self):
+    def filesize(self) -> int:
         pass
 
-    def open(self, mode):
-        raise 'fsobject_base.open not implemented'
+    @abstractmethod
+    def open(self, mode: str):
+        """Open a file handle for this object."""
+        pass
 
-    def shortname(self):
-        return self.path.split('/')[-1]
+    def shortname(self) -> str:
+        return self.path.split("/")[-1]
 
     @abstractmethod
-    def utc_mtime(self):
+    def utc_mtime(self) -> float:
+        pass
+
+    @abstractmethod
+    def set_mtime(self, mtime: float):
+        """Set the modification time of this object."""
         pass
 
 
-class fopen():
-    def __init__(self, ff, mode):
-        self.objf = ff
-        self.mode = mode
-        self.fp = None
-
-    def __enter__(self):
-        self.fp = self.objf.open(self.mode)
-        return self.fp
-
-    def __exit__(self, ftype, value, traceback):
-        self.fp.close()
+@contextmanager
+def fopen(fso: FSObjectBase, mode: str):
+    """Context manager wrapper around fsobject.open()."""
+    fp = fso.open(mode)
+    try:
+        yield fp
+    finally:
+        fp.close()
 
 
-class fs_base(ABC):
-    @abstractmethod
-    def __init__(self, supportsopen=False):
+class FSBase(ABC):
+    """Abstract base class representing a filesystem."""
+
+    def __init__(self, supportsopen: bool = False):
         self.supportsopen = supportsopen
-        self.files = {}
+        self.files: Dict[str, FSObjectBase] = {}
 
     def refresh(self):
-        # Can be used to reconnect in the case of filesystems that are
-        # connection-based (smb, irods, ftp)
+        """Reconnect or re-evaluate state for connection-based filesystems."""
         pass
 
     def cleanup(self):
+        """Clean up filesystem resources."""
         pass
 
     def invalidate_cache(self):
         self.files = {}
 
-    def invalidate_cache_entry(self, path):
-        if path in self.files:
-            del self.files[path]
+    def invalidate_cache_entry(self, path: str):
+        self.files.pop(path, None)
 
     @abstractmethod
-    def ls(self, path, skip_inaccessible=False):
+    def ls(self, path: str, skip_inaccessible: bool = False) -> List[FSObjectBase]:
         pass
 
-    def lsdirnames(self, path):
-        result = [a.shortname() for a in self.ls(path) if a.isdir()]
-        return result
+    def lsdirnames(self, path: str) -> List[str]:
+        return [entry.shortname() for entry in self.ls(path) if entry.isdir()]
 
-    def lsfilenames(self, path):
-        result = [a.shortname() for a in self.ls(path) if not a.isdir()]
-        return result
+    def lsfilenames(self, path: str) -> List[str]:
+        return [entry.shortname() for entry in self.ls(path) if not entry.isdir()]
 
-    def lsdirs(self, path, skip_inaccessible=False):
+    def lsdirs(self, path: str, skip_inaccessible: bool = False) -> List[FSObjectBase]:
         if skip_inaccessible:
-            result = [a for a in self.ls(
-                path, skip_inaccessible=True) if a.isdir() and a.accessible()]
-        else:
-            result = [a for a in self.ls(path) if a.isdir()]
-        return result
+            return [
+                entry
+                for entry in self.ls(path, skip_inaccessible=True)
+                if entry.isdir() and entry.accessible()
+            ]
+        return [entry for entry in self.ls(path) if entry.isdir()]
 
-    def _pathsplit(self, path):
-        spath = path.split('/')
-        base = '/' + '/'.join(spath[1:-1])
+    def _pathsplit(self, path: str) -> Tuple[str, str]:
+        spath = path.split("/")
+        base = "/" + "/".join(spath[1:-1])
         return base, spath[-1]
 
     @abstractmethod
-    def fileexists(self, path):
+    def fileexists(self, path: str) -> bool:
         pass
 
-    def glob(self, path):
-        result = []
+    def glob(self, path: str) -> List[str]:
         head, tail = os.path.split(path)
-        for filename in self.lsfilenames(head):
-            if fnmatch.fnmatch(filename, tail):
-                result.append(os.path.join(head, filename))
-        return result
+        return [
+            os.path.join(head, filename)
+            for filename in self.lsfilenames(head)
+            if fnmatch.fnmatch(filename, tail)
+        ]
 
-    def foldermtime(self, path):
-        mtime = 0
-        pathListing = self.ls(path)
-        for entry in pathListing:
-            if entry.isdir() and entry.shortname() != '.' and entry.shortname() != '..':
+    def foldermtime(self, path: str) -> float:
+        mtime = 0.0
+        for entry in self.ls(path):
+            if entry.isdir() and entry.shortname() not in [".", ".."]:
                 mtime = max(mtime, self.foldermtime(entry.path))
             else:
                 mtime = max(mtime, entry.utc_mtime())
         return mtime
 
     @abstractmethod
-    def folderexists(self, path):
+    def folderexists(self, path: str) -> bool:
         pass
 
     @abstractmethod
-    def _getfile(self, path):
+    def _getfile(self, path: str) -> FSObjectBase:
         pass
-        # return fsobject_base(self, path)
 
-    def getfile(self, path):
+    def getfile(self, path: str) -> FSObjectBase:
         if path not in self.files:
             self.files[path] = self._getfile(path)
         return self.files[path]
 
-    def getfolder(self, path):
+    def getfolder(self, path: str) -> FSObjectBase:
         return self.getfile(path)
 
     @abstractmethod
-    def mkdir(self, path, parents=False):
+    def mkdir(self, path: str, parents: bool = False):
         pass
 
-    def createfile(self, path):
-        logger.error('%s :createfile not implemented in ' % self.__class__)
-        exit(2)
+    @abstractmethod
+    def createfile(self, path: str):
+        """Create a new file handle at target path."""
+        pass
 
-    def deletefile(self, path):
-        logger.error('%s :deletefile not implemented in ' % self.__class__)
-        exit(2)
+    @abstractmethod
+    def deletefile(self, path: str):
+        """Delete file at target path."""
+        pass
 
-    def syncfolderto(self, sourcepath, destfs, destpath):
-        logger.debug("sync_folder %s to %s" % (sourcepath, destpath))
+    def copyfrom(self, source_fp, dest_path: str):
+        """Fallback stream writer for filesystems that do not support open()."""
+        raise NotImplementedError(
+            f"copyfrom is not implemented for {self.__class__.__name__}"
+        )
 
-        copyCounter = 0
+    def syncfolderto(self, sourcepath: str, destfs: "FSBase", destpath: str) -> int:
+        """Recursively synchronize files from sourcepath to destpath on destfs."""
+        logger.debug(f"sync_folder {sourcepath} to {destpath}")
+        copy_counter = 0
 
         if not destfs.folderexists(destpath):
             destfs.mkdir(destpath)
@@ -253,29 +260,31 @@ class fs_base(ABC):
         for entry in self.ls(sourcepath):
             destfile = os.path.join(destpath, entry.shortname())
             if entry.isdir():
-                if not entry.shortname() in ['.', '..']:
-                    self.syncfolderto(entry.path, destfs, destfile)
+                if entry.shortname() not in [".", ".."]:
+                    copy_counter += self.syncfolderto(entry.path, destfs, destfile)
             else:
-                bcopy = False
+                should_copy = False
                 if not destfs.fileexists(destfile):
-                    logger.debug('Destination not found')
-                    bcopy = True
-                elif not entry.compareto(destfs.getfile(destfile)):
-                    logger.debug('Comparison failed')
-                    bcopy = True
-                if bcopy:
-                    logger.debug('Copy %s to %s' % (entry.path, destfile))
-                    copyCounter += 1
+                    logger.debug("Destination not found")
+                    should_copy = True
+                elif not entry.compare_to(destfs.getfile(destfile)):
+                    logger.debug("Comparison failed")
+                    should_copy = True
+
+                if should_copy:
+                    logger.debug(f"Copy {entry.path} to {destfile}")
+                    copy_counter += 1
                     if destfs.supportsopen:
                         entry.copyto(destfs, destfile)
-                    elif self.supportsopen():
+                    elif self.supportsopen:
                         with entry.open("rb") as fp_source:
                             destfs.copyfrom(fp_source, destfile)
                     else:
-                        logger.error('Error: cannot copy %s to %s' %
-                                     (entry.shortname(), destfile))
-                        exit(2)
+                        raise RuntimeError(
+                            f"Cannot copy {entry.shortname()} to {destfile}: "
+                            "neither source nor destination supports open operations."
+                        )
 
                     destfs.getfile(destfile).set_mtime(entry.utc_mtime())
 
-        return copyCounter
+        return copy_counter
