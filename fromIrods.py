@@ -104,8 +104,8 @@ def download_files(output_dir, object_ids, files_by_path):
     files = files_by_id + files_by_path
     logger.debug(f"will download {len(files)} files from irods." )
 
-    fs_source = factory.createfs('irods')
-    fs_dest = factory.createfs('local')
+    fs_source = factory.create_fs('irods')
+    fs_dest = factory.create_fs('local')
 
     # Create copy processes list
     procs = []

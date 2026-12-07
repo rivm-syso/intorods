@@ -4,82 +4,87 @@
 Created on Wed May  8 10:25:59 2019
 
 @author: Erwin van Wieringen
+Purpose: Local filesystem implementation concrete classes
 """
 
 import glob
 import math
 import os
+from typing import List, Optional
 
-from intorods.filesys.fs_base import factory, fs_base, fsobject_base
+from intorods.filesys.fs_base import (
+    factory,
+    FSBase,
+    FSObjectBase,
+)
 
 
-class file_local(fsobject_base):
-    def __init__(self, fso, path):
+class LocalFSObject(FSObjectBase):
+    """Concrete FSObject implementation for local OS files and directories."""
+
+    def __init__(self, fso: "LocalFS", path: str):
         super().__init__(fso, path)
-        self.fp = None
-        self.__update()
+        self._stat_cache: Optional[os.stat_result] = None
 
-    def __update(self):
-        self.stat = os.stat(self.path)
+    def refresh_stat(self) -> os.stat_result:
+        """Fetch and cache fresh stat data for this path."""
+        self._stat_cache = os.stat(self.path)
+        return self._stat_cache
 
-    def filesize(self):
+    @property
+    def stat(self) -> os.stat_result:
+        if self._stat_cache is None:
+            self.refresh_stat()
+        return self._stat_cache
+
+    def filesize(self) -> int:
         return self.stat.st_size
 
-    def isdir(self):
+    def isdir(self) -> bool:
         return os.path.isdir(self.path)
 
-    def isfile(self):
+    def isfile(self) -> bool:
         return os.path.isfile(self.path)
 
-    def accessible(self):
+    def accessible(self) -> bool:
         if self.isdir():
             return os.access(self.path, os.X_OK)
-        else:
-            return os.access(self.path, os.R_OK)
+        return os.access(self.path, os.R_OK)
 
-    def close(self):
-        self.fp.close()
+    def open(self, mode: str):
+        """Open and return a fresh file handle."""
+        return open(self.path, mode)
 
-    def open(self, mode):
-        self.fp = open(self.path, mode)
-        return self.fp
-
-    def utc_mtime(self):
+    def utc_mtime(self) -> int:
         return math.floor(self.stat.st_mtime)
 
-    def set_mtime(self, mtime):
+    def set_mtime(self, mtime: float):
         os.utime(self.path, (mtime, mtime))
-        self.__update()
+        self.refresh_stat()
 
 
-class fs_local(fs_base):
+class LocalFS(FSBase):
+    """Concrete FSBase implementation for local disk filesystem operations."""
+
     def __init__(self):
         super().__init__(supportsopen=True)
 
-    def createfile(self, path):
-        return open(path, 'wb')
+    def createfile(self, path: str):
+        return open(path, "wb")
 
-    @staticmethod
-    def factory(**kwargs):
-        return fs_local(**kwargs)
+    def fileexists(self, path: str) -> bool:
+        return os.path.isfile(path)
 
-    def fileexists(self, path):
-        # Check existence of path. Path may contain glob wildcard characters.
-        return len(glob.glob(str(path))) > 0
-
-    def folderexists(self, path):
+    def folderexists(self, path: str) -> bool:
         return os.path.isdir(path)
 
-    def _getfile(self, path):
-        return file_local(self, path)
+    def _getfile(self, path: str) -> LocalFSObject:
+        return LocalFSObject(self, path)
 
-    def getfolder(self, path):
-        return file_local(self, path)
-
-    def ls(self, path, skip_inaccessible=False):
+    def ls(self, path: str, skip_inaccessible: bool = False) -> List[LocalFSObject]:
         result = []
         for entry in os.listdir(path):
-            fullpath = path + '/' + entry
+            fullpath = os.path.join(path, entry)
             try:
                 ff = self.getfile(fullpath)
                 result.append(ff)
@@ -88,29 +93,22 @@ class fs_local(fs_base):
                     raise e
         return result
 
-    def glob(self, path):
+    def glob(self, path: str) -> List[str]:
         return glob.glob(str(path))
-        pass
 
-    def lsdirnames(self, path):
-        result = [f.name for f in os.scandir(path) if f.is_dir()]
-        return result
-
-    def lsfilenames(self, path):
-        result = [f.name for f in os.scandir(path) if not f.is_dir()]
-        return result
-
-    def mkdir(self, path, parents=False):
+    def mkdir(self, path: str, parents: bool = False):
         if parents:
-            os.makedirs(path)
+            os.makedirs(path, exist_ok=True)
         else:
             os.mkdir(path)
 
-    def open(self, path, mode):
+    def open(self, path: str, mode: str):
         return open(path, mode)
 
-    def deletefile(self, path):
+    def deletefile(self, path: str):
         os.remove(path)
+        self.invalidate_cache_entry(path)
 
 
-factory.register('local', fs_local.factory, '')
+# Register local filesystem with factory
+factory.register("local", LocalFS, "Local OS Filesystem")
